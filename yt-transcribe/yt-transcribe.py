@@ -67,18 +67,42 @@ def get_available_subtitles(video_info: dict) -> tuple[dict, dict]:
     return manual_subs, auto_subs
 
 
+def find_language_in_subs(lang: str, manual_subs: dict, auto_subs: dict) -> tuple[str, bool] | None:
+    if lang in manual_subs:
+        return lang, False
+    if lang in auto_subs:
+        return lang, True
+    lang_prefix = lang.split("-")[0]
+    for key in manual_subs:
+        if key.startswith(lang_prefix):
+            return key, False
+    for key in auto_subs:
+        if key.startswith(lang_prefix):
+            return key, True
+    return None
+
+
 def select_best_subtitle(
-    manual_subs: dict, auto_subs: dict, preferred_lang: str | None
+    manual_subs: dict, auto_subs: dict, preferred_lang: str | None, video_lang: str | None
 ) -> tuple[str, bool]:
     if preferred_lang:
-        if preferred_lang in manual_subs:
-            return preferred_lang, False
-        if preferred_lang in auto_subs:
-            return preferred_lang, True
+        result = find_language_in_subs(preferred_lang, manual_subs, auto_subs)
+        if result:
+            return result
         available = list(manual_subs.keys()) + list(auto_subs.keys())
         print(f"Error: Language '{preferred_lang}' not found.")
         print(f"Available languages: {', '.join(sorted(set(available)))}")
         sys.exit(1)
+
+    if video_lang:
+        result = find_language_in_subs(video_lang, manual_subs, auto_subs)
+        if result:
+            return result
+
+    for fallback in ["en", "pt", "es"]:
+        result = find_language_in_subs(fallback, manual_subs, auto_subs)
+        if result:
+            return result
 
     if manual_subs:
         lang = next(iter(manual_subs.keys()))
@@ -165,20 +189,67 @@ def parse_vtt(vtt_path: Path) -> list[tuple[str, str]]:
     return entries
 
 
+def find_overlap(text1: str, text2: str) -> int:
+    max_overlap = min(len(text1), len(text2))
+    for i in range(max_overlap, 0, -1):
+        if text1[-i:].lower() == text2[:i].lower():
+            return i
+    return 0
+
+
+def merge_entries(entries: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if not entries:
+        return []
+
+    result: list[tuple[str, str]] = []
+    merged_text = ""
+
+    for time, text in entries:
+        if not merged_text:
+            merged_text = text
+            result.append((time, text))
+            continue
+
+        overlap = find_overlap(merged_text, text)
+        if overlap > 0:
+            new_text = text[overlap:]
+            if new_text.strip():
+                merged_text += new_text
+                result.append((time, new_text.strip()))
+        elif text.lower() not in merged_text.lower():
+            merged_text += " " + text
+            result.append((time, text))
+
+    return result
+
+
 def deduplicate_entries(entries: list[tuple[str, str]]) -> list[tuple[str, str]]:
     if not entries:
         return []
 
-    deduped = []
-    seen_texts = set()
+    merged = merge_entries(entries)
 
-    for time, text in entries:
-        normalized = text.lower().strip()
-        if normalized not in seen_texts:
-            seen_texts.add(normalized)
-            deduped.append((time, text))
+    consolidated: list[tuple[str, str]] = []
+    current_time = merged[0][0]
+    current_text = ""
 
-    return deduped
+    for time, text in merged:
+        if current_text.rstrip().endswith((".", "!", "?")):
+            if current_text.strip():
+                consolidated.append((current_time, current_text.strip()))
+            current_time = time
+            current_text = text
+        else:
+            if current_text:
+                current_text += " " + text
+            else:
+                current_text = text
+                current_time = time
+
+    if current_text.strip():
+        consolidated.append((current_time, current_text.strip()))
+
+    return consolidated
 
 
 def format_clean_text(entries: list[tuple[str, str]]) -> str:
@@ -232,7 +303,8 @@ def main() -> None:
         print("Error: No subtitles available for this video.")
         sys.exit(1)
 
-    lang, is_auto = select_best_subtitle(manual_subs, auto_subs, args.lang)
+    video_lang = video_info.get("language")
+    lang, is_auto = select_best_subtitle(manual_subs, auto_subs, args.lang, video_lang)
     sub_type = "auto-generated" if is_auto else "manual"
     print(f"Using {sub_type} subtitles in '{lang}'")
 
